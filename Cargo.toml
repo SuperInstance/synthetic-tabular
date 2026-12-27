@@ -1,0 +1,12 @@
+[package]
+name = "synthetic-tabular"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+license = "MIT"
+description = "Gaussian-copula synthetic tabular data with a differential-privacy epsilon ledger"
+repository = "https://github.com/SuperInstance/synthetic-tabular"
+keywords = ["synthetic-data", "copula", "privacy", "epsilon", "tabular"]
+categories = ["science", "algorithms"]
+
+[dependencies]
