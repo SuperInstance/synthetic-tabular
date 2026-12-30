@@ -6,6 +6,8 @@ rust-version = "1.70"
 license = "MIT"
 description = "Gaussian-copula synthetic tabular data with a differential-privacy epsilon ledger"
 repository = "https://github.com/SuperInstance/synthetic-tabular"
+documentation = "https://docs.rs/synthetic-tabular"
+homepage = "https://crates.io/crates/synthetic-tabular"
 keywords = ["synthetic-data", "copula", "privacy", "epsilon", "tabular"]
 categories = ["science", "algorithms"]
 

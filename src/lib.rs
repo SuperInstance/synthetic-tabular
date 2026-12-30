@@ -3,7 +3,7 @@
 //! differential-privacy releases, and a measured fidelity statistic
 //! instead of a vibe.
 //!
-//! Two different claims, kept separate because conflating them is
+//! Three different claims, kept separate because conflating them is
 //! the standard fraud in this space:
 //! 1. **Copula samples** resemble the training marginals/correlation
 //!    (measured: per-column KS statistic, correlation error). They
@@ -12,6 +12,11 @@
 //!    noise calibrated to sensitivity and charge epsilon against a
 //!    budget that *refuses* when exhausted. Composition is basic
 //!    (epsilons add) — stated, not hidden.
+//! 3. **Continuous marginals only** ([`Copula::fit_diagnostics`]):
+//!    a Gaussian copula fitted to binary columns reproduces the
+//!    *latent* Gaussian dependence, which thresholding back to two
+//!    values attenuates. Detected and reported, never silently
+//!    assumed away.
 //!
 //! ```
 //! use synthetic_tabular::{Copula, EpsilonLedger};
@@ -51,6 +56,9 @@ impl Rng {
 
 /// Gaussian copula over numeric columns: means, sds, correlation,
 /// Cholesky factor of the correlation matrix.
+///
+/// Assumes continuous marginals; see [`Copula::fit_diagnostics`] for
+/// the binary-column caveat.
 pub struct Copula {
     pub means: Vec<f64>,
     pub sds: Vec<f64>,
@@ -58,10 +66,123 @@ pub struct Copula {
     chol: Vec<Vec<f64>>,
 }
 
+/// A column whose observed support has exactly two distinct values.
+///
+/// A Gaussian copula assumes continuous marginals. A two-valued
+/// column is a Bernoulli marginal: the copula models the *latent*
+/// Gaussian dependence, and thresholding the samples back to two
+/// values attenuates the dependence that is actually observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BinaryLikeColumn {
+    /// Index of the column in the inspected matrix.
+    pub column: usize,
+    /// Number of distinct values observed in the column (always 2).
+    pub distinct_values: usize,
+}
+
+/// Marginal diagnostics for data offered to a Gaussian copula.
+///
+/// Produced by [`Copula::fit_diagnostics`]. The Gaussian copula
+/// assumes every column has a continuous marginal; a column whose
+/// support holds exactly two distinct values violates that
+/// assumption — see [`Copula::fit`] for the measured attenuation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FitDiagnostics {
+    /// Number of columns in the inspected matrix.
+    pub columns: usize,
+    /// Columns whose support holds exactly two distinct values.
+    pub binary_like_columns: Vec<BinaryLikeColumn>,
+    /// Warnings, one per flagged column, plus a dataset-level warning
+    /// when every column is flagged.
+    pub warnings: Vec<String>,
+}
+
+impl FitDiagnostics {
+    /// True when no column violates the continuous-marginal assumption.
+    pub fn is_clean(&self) -> bool {
+        self.binary_like_columns.is_empty()
+    }
+
+    /// True when at least one column is binary-like.
+    pub fn has_binary_like(&self) -> bool {
+        !self.binary_like_columns.is_empty()
+    }
+
+    /// True when every column is binary-like.
+    pub fn all_binary_like(&self) -> bool {
+        self.columns > 0 && self.binary_like_columns.len() == self.columns
+    }
+}
+
+/// Refusal from [`Copula::fit_strict`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FitError {
+    /// The data could not be fitted at all; see [`Copula::fit`].
+    NotFit,
+    /// The data was fitted, but its marginals violate the Gaussian
+    /// copula assumption.
+    BinaryLikeColumns {
+        /// Indices of the offending columns.
+        columns: Vec<usize>,
+    },
+}
+
+impl std::fmt::Display for FitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FitError::NotFit => {
+                write!(f, "data could not be fitted (see Copula::fit)")
+            }
+            FitError::BinaryLikeColumns { columns } => write!(
+                f,
+                "Gaussian copula assumption violated: column(s) {columns:?} have a two-valued support"
+            ),
+        }
+    }
+}
+
+/// Number of distinct values in a column, with a small tolerance so
+/// that float noise around a cut does not split one value in two.
+fn distinct_values(column: &[f64]) -> usize {
+    let mut vals: Vec<f64> = column.iter().copied().filter(|v| v.is_finite()).collect();
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut distinct = 0usize;
+    let mut previous: Option<f64> = None;
+    for v in vals {
+        match previous {
+            Some(p) if (v - p).abs() <= 1e-9 => {}
+            _ => {
+                distinct += 1;
+                previous = Some(v);
+            }
+        }
+    }
+    distinct
+}
+
 impl Copula {
     /// Fit; `None` on empty/ragged data, a constant column, or a
     /// correlation matrix that is not positive definite (refusal,
     /// not silent jitter — jitter would change the claim).
+    ///
+    /// # Caveat: binary columns
+    ///
+    /// This fits a *numeric Gaussian* copula, so it assumes every
+    /// column has a continuous marginal. A column whose support holds
+    /// two values is a Bernoulli marginal: the copula reproduces the
+    /// *latent* Gaussian dependence, and thresholding the samples back
+    /// to two values attenuates the dependence that is actually
+    /// observed. The `causal-uq-lab` builder measured this on an
+    /// all-binary five-column fixture (n = 209 complete cases, 32
+    /// cohorts, seed 42): the median naive contrast of the synthetic
+    /// cohorts was 0.136 against 0.258 observed — [measured] by that
+    /// builder, [unverified] here.
+    ///
+    /// `fit` still accepts such data: refusing it would break
+    /// existing callers. Use [`Copula::fit_diagnostics`] to detect the
+    /// situation and [`Copula::fit_strict`] to refuse it. A binary or
+    /// latent-threshold copula mode is not in this crate — for binary
+    /// columns use a Bernoulli copula / latent-threshold model.
     pub fn fit(data: &[Vec<f64>]) -> Option<Copula> {
         if data.len() < 3 {
             return None;
@@ -120,6 +241,81 @@ impl Copula {
         })
     }
 
+    /// Diagnose the marginals of `data` against the Gaussian copula
+    /// assumption, without fitting anything.
+    ///
+    /// A column whose support holds exactly two distinct values is
+    /// reported in [`FitDiagnostics::binary_like_columns`]; when every
+    /// column is binary-like, [`FitDiagnostics::all_binary_like`] is
+    /// true and the diagnostics carry a dataset-level warning. The
+    /// marginals of such a dataset are reproduced exactly by
+    /// [`Copula::sample`], but the *dependence* is not: the copula
+    /// fits the latent Gaussian correlation and thresholding the
+    /// samples back to two values attenuates it (see [`Copula::fit`]
+    /// for the measured attenuation).
+    ///
+    /// Ragged rows are read where present; non-finite values are
+    /// ignored. The check is on the observed support only.
+    pub fn fit_diagnostics(data: &[Vec<f64>]) -> FitDiagnostics {
+        let columns = data.first().map_or(0, |r| r.len());
+        let mut binary_like_columns = Vec::new();
+        let mut warnings = Vec::new();
+        for j in 0..columns {
+            let column: Vec<f64> = data.iter().filter_map(|r| r.get(j).copied()).collect();
+            match distinct_values(&column) {
+                2 => {
+                    binary_like_columns.push(BinaryLikeColumn {
+                        column: j,
+                        distinct_values: 2,
+                    });
+                    warnings.push(format!(
+                        "column {j} has a two-valued support: a Gaussian copula assumes continuous marginals, so this column's dependence is attenuated once the samples are thresholded back"
+                    ));
+                }
+                1 => warnings.push(format!(
+                    "column {j} is constant: Copula::fit refuses constant columns"
+                )),
+                _ => {}
+            }
+        }
+        if binary_like_columns.len() == columns && columns > 0 {
+            warnings.push(format!(
+                "all {columns} columns are binary-like: the Gaussian copula assumption is violated for the whole dataset, and the observed dependence is attenuated relative to the fitted correlation"
+            ));
+        }
+        FitDiagnostics {
+            columns,
+            binary_like_columns,
+            warnings,
+        }
+    }
+
+    /// Fit, refusing data whose marginals violate the Gaussian copula
+    /// assumption.
+    ///
+    /// The refusal is [`FitError::BinaryLikeColumns`], naming the
+    /// offending columns; data that cannot be fitted at all is
+    /// [`FitError::NotFit`]. [`Copula::fit`] is unchanged and stays
+    /// permissive.
+    pub fn fit_strict(data: &[Vec<f64>]) -> Result<Copula, FitError> {
+        let cop = Copula::fit(data).ok_or(FitError::NotFit)?;
+        let diagnostics = Copula::fit_diagnostics(data);
+        if diagnostics.has_binary_like() {
+            return Err(FitError::BinaryLikeColumns {
+                columns: diagnostics
+                    .binary_like_columns
+                    .iter()
+                    .map(|c| c.column)
+                    .collect(),
+            });
+        }
+        Ok(cop)
+    }
+
+    /// Draw `n` rows from the fitted copula with the given seed;
+    /// reproducible. The rows are continuous: a binary column has to
+    /// be thresholded by the caller, and thresholding attenuates the
+    /// dependence (see [`Copula::fit`]).
     pub fn sample(&self, n: usize, seed: u64) -> Vec<Vec<f64>> {
         let d = self.means.len();
         let mut rng = Rng(seed);
